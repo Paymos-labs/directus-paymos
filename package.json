@@ -1,0 +1,61 @@
+{
+  "name": "directus-extension-paymos",
+  "version": "1.0.0",
+  "description": "Official Paymos stablecoin payment endpoint extension for Directus 11 (USDT, USDC, USD1, DAI, and XAUT across 13 networks).",
+  "icon": "payments",
+  "keywords": [
+    "directus",
+    "directus-extension",
+    "directus-custom-endpoint",
+    "paymos",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "crypto",
+    "payments"
+  ],
+  "homepage": "https://paymos.io",
+  "bugs": "https://github.com/Paymos-labs/directus-paymos/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Paymos-labs/directus-paymos.git"
+  },
+  "license": "MIT",
+  "author": "Paymos Labs <support@paymos.io>",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "directus:extension": {
+    "type": "endpoint",
+    "path": "dist/index.js",
+    "source": "src/index.ts",
+    "host": "^11.0.0"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsup",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run check && npm run build && npm test"
+  },
+  "dependencies": {
+    "@paymos/sdk": "^2.7.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.4"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
