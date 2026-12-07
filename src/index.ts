@@ -159,9 +159,7 @@ export function registerPaymosEndpoint(
       return;
     }
 
-    const signature = (
-      getHeader(req.headers, "x-webhook-signature") || getHeader(req.headers, "x-paymos-signature")
-    ).trim();
+    const signature = getHeader(req.headers, "x-webhook-signature").trim();
     if (!signature) {
       res.status(401).json({ error: "Missing X-Webhook-Signature header" });
       return;
