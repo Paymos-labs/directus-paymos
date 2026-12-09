@@ -1,6 +1,6 @@
 {
   "name": "directus-extension-paymos",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Official Paymos crypto payment gateway endpoint extension for Directus 11 — accept USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks.",
   "icon": "payments",
   "keywords": [

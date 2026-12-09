@@ -7,16 +7,26 @@ import {
   type NetworkCode,
 } from "@paymos/sdk";
 
+export interface DirectusAccountabilityLike {
+  user?: string | null;
+  role?: string | null;
+  admin?: boolean;
+}
+
 export interface DirectusRequestLike {
   body?: unknown;
   rawBody?: string | Buffer;
   params?: Record<string, string>;
   headers: Record<string, string | string[] | undefined>;
+  accountability?: DirectusAccountabilityLike | null;
 }
 
 export interface DirectusResponseLike {
   status(code: number): DirectusResponseLike;
   json(payload: unknown): void;
+  setHeader?(name: string, value: string): unknown;
+  header?(name: string, value: string): unknown;
+  type?(contentType: string): unknown;
 }
 
 export type DirectusRouteHandler = (req: DirectusRequestLike, res: DirectusResponseLike) => void | Promise<void>;
@@ -65,6 +75,11 @@ function getHeader(headers: Record<string, string | string[] | undefined>, name:
   return "";
 }
 
+function hasAuthenticatedUser(req: DirectusRequestLike): boolean {
+  const user = req.accountability?.user;
+  return typeof user === "string" && user.trim().length > 0;
+}
+
 export function createPaymosClientFromEnv(env: Record<string, string | undefined> = process.env): Paymos {
   const apiKey = (env.PAYMOS_API_KEY ?? "").trim();
   const apiSecret = (env.PAYMOS_API_SECRET ?? "").trim();
@@ -81,6 +96,31 @@ export function createPaymosClientFromEnv(env: Record<string, string | undefined
   });
 }
 
+function setResponseHeader(res: DirectusResponseLike, name: string, value: string): void {
+  if (typeof res.setHeader === "function") {
+    res.setHeader(name, value);
+  } else if (typeof res.header === "function") {
+    res.header(name, value);
+  }
+}
+
+function sendProblem(res: DirectusResponseLike, status: number, title: string, detail: string, code: string): void {
+  setResponseHeader(res, "X-Content-Type-Options", "nosniff");
+  setResponseHeader(res, "Cache-Control", "no-store");
+  if (typeof res.type === "function") {
+    res.type("application/problem+json; charset=utf-8");
+  } else {
+    setResponseHeader(res, "Content-Type", "application/problem+json; charset=utf-8");
+  }
+  res.status(status).json({
+    type: `https://paymos.io/docs/errors/codes#${code}`,
+    title,
+    status,
+    detail,
+    code,
+  });
+}
+
 export function registerPaymosEndpoint(
   router: DirectusRouterLike,
   context: DirectusEndpointContext = {},
@@ -90,17 +130,22 @@ export function registerPaymosEndpoint(
   const getClient = (): PaymosEndpointClientLike => deps.client ?? createPaymosClientFromEnv(env);
 
   router.post("/checkout", async (req, res) => {
+    if (!hasAuthenticatedUser(req)) {
+      sendProblem(res, 401, "Unauthorized", "Authentication required", "authentication_required");
+      return;
+    }
+
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
       const amount = String(body.amount ?? "").trim();
       const projectId = String(body.projectId ?? env.PAYMOS_PROJECT_ID ?? "").trim();
 
       if (!amount) {
-        res.status(400).json({ error: "amount is required" });
+        sendProblem(res, 400, "Bad Request", "amount is required", "amount_required");
         return;
       }
       if (!projectId) {
-        res.status(400).json({ error: "projectId is required (in request body or PAYMOS_PROJECT_ID)" });
+        sendProblem(res, 400, "Bad Request", "projectId is required", "project_id_required");
         return;
       }
 
@@ -119,7 +164,7 @@ export function registerPaymosEndpoint(
       });
 
       if (!invoice.invoiceId || !invoice.paymentUrl) {
-        res.status(502).json({ error: "Incomplete invoice response from Paymos API" });
+        sendProblem(res, 502, "Bad Gateway", "Incomplete invoice response from Paymos API", "upstream_incomplete_invoice");
         return;
       }
 
@@ -132,15 +177,20 @@ export function registerPaymosEndpoint(
       });
     } catch (err) {
       context.logger?.error?.("Paymos checkout error", err);
-      res.status(500).json({ error: err instanceof Error ? err.message : "Paymos checkout failed" });
+      sendProblem(res, 500, "Internal Server Error", "Paymos checkout failed", "checkout_failed");
     }
   });
 
   router.get("/invoices/:id", async (req, res) => {
+    if (!hasAuthenticatedUser(req)) {
+      sendProblem(res, 401, "Unauthorized", "Authentication required", "authentication_required");
+      return;
+    }
+
     try {
       const id = String(req.params?.id ?? "").trim();
       if (!id) {
-        res.status(400).json({ error: "invoice id is required" });
+        sendProblem(res, 400, "Bad Request", "invoice id is required", "invoice_id_required");
         return;
       }
       const client = getClient();
@@ -148,40 +198,48 @@ export function registerPaymosEndpoint(
       res.status(200).json(invoice);
     } catch (err) {
       context.logger?.error?.("Paymos invoices.get error", err);
-      res.status(500).json({ error: err instanceof Error ? err.message : "Failed to fetch invoice" });
+      sendProblem(res, 500, "Internal Server Error", "Failed to fetch invoice", "invoice_fetch_failed");
     }
   });
 
   router.post("/webhook", (req, res) => {
-    const secret = (env.PAYMOS_WEBHOOK_SECRET ?? "").trim();
-    if (!secret) {
-      res.status(500).json({ error: "PAYMOS_WEBHOOK_SECRET is not configured" });
-      return;
-    }
-
-    const signature = getHeader(req.headers, "x-webhook-signature").trim();
-    if (!signature) {
-      res.status(401).json({ error: "Missing X-Webhook-Signature header" });
-      return;
-    }
-
     const payload =
       typeof req.rawBody === "string"
         ? req.rawBody
         : Buffer.isBuffer(req.rawBody)
           ? req.rawBody.toString("utf8")
-          : typeof req.body === "string"
-            ? req.body
-            : JSON.stringify(req.body ?? {});
-
-    const verifier = new WebhookVerifier(secret);
-    if (!verifier.verify(signature, payload)) {
-      res.status(401).json({ error: "Invalid Paymos webhook signature" });
+          : null;
+    if (payload === null || payload.trim().length === 0) {
+      sendProblem(res, 400, "Bad Request", "Non-empty rawBody is required for webhook signature verification", "raw_body_required");
       return;
     }
 
-    const event = verifier.constructEvent(signature, payload);
-    res.status(200).json({ received: true, verified: true, eventType: event.eventType });
+    const secret = (env.PAYMOS_WEBHOOK_SECRET ?? "").trim();
+    if (!secret) {
+      context.logger?.error?.("Paymos webhook received while PAYMOS_WEBHOOK_SECRET is not configured");
+      sendProblem(res, 401, "Unauthorized", "Invalid Paymos webhook signature", "invalid_signature");
+      return;
+    }
+
+    const signature = getHeader(req.headers, "x-webhook-signature").trim();
+    if (!signature) {
+      sendProblem(res, 401, "Unauthorized", "Invalid Paymos webhook signature", "invalid_signature");
+      return;
+    }
+
+    const verifier = new WebhookVerifier(secret);
+    if (!verifier.verify(signature, payload)) {
+      sendProblem(res, 401, "Unauthorized", "Invalid Paymos webhook signature", "invalid_signature");
+      return;
+    }
+
+    try {
+      const event = verifier.constructEvent(signature, payload);
+      res.status(200).json({ received: true, verified: true, eventType: event.eventType });
+    } catch (err) {
+      context.logger?.warn?.("Paymos webhook payload parse error", err);
+      sendProblem(res, 400, "Bad Request", "Invalid Paymos webhook payload", "invalid_payload");
+    }
   });
 }
 
