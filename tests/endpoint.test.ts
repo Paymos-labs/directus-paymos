@@ -201,7 +201,7 @@ describe("directus-extension-paymos", () => {
       event_type: "invoice.paid",
       version: 1,
       occurred_at: ts,
-      data: { invoice_id: "inv_dir_003" },
+      data: { invoice_id: "inv_dir_003", is_test: true },
     });
     const sig = createHmac("sha256", secret).update(`${ts}.${rawBody}`).digest("hex");
     const sigHeader = `t=${ts},v1=${sig}`;
@@ -464,5 +464,147 @@ describe("directus-extension-paymos", () => {
     expect(emptyUnconfigured.getStatus()).toBe(400);
     expect(emptyConfigured.getStatus()).toBe(400);
     expect(emptyUnconfigured.getBody()).toEqual(emptyConfigured.getBody());
+  });
+
+  it("POST /webhook enforces R9-A4-03 whsec_live_/whsec_test_ and strict boolean data.is_test parity (HTTP 403)", () => {
+    const ts = Math.floor(Date.now() / 1000);
+    const liveSecret = "whsec_live_directus_prod";
+    const testSecret = "whsec_test_directus_sb";
+    const unprefixed = "whsec_directus_legacy";
+
+    const sendSigned = (
+      env: Record<string, string | undefined>,
+      secret: string,
+      data: Record<string, unknown>,
+    ) => {
+      const { router, routes } = createMockRouter();
+      registerPaymosEndpoint(router, { env });
+      const handler = routes.get("POST /webhook")!;
+      const rawBody = JSON.stringify({
+        event_id: "evt_env_dir",
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: ts,
+        data,
+      });
+      const sig = createHmac("sha256", secret).update(`${ts}.${rawBody}`).digest("hex");
+      const out = createMockRes();
+      handler(
+        {
+          rawBody,
+          headers: { "X-Webhook-Signature": `t=${ts},v1=${sig}` },
+        },
+        out.res,
+      );
+      return out;
+    };
+
+    // 1. Sandbox event (is_test: true) against Live API key -> 403 environment_mismatch
+    const sbInLive = sendSigned(
+      { PAYMOS_API_KEY: "pk_live_prod", PAYMOS_WEBHOOK_SECRET: liveSecret },
+      liveSecret,
+      { invoice_id: "inv_1", is_test: true },
+    );
+    expect(sbInLive.getStatus()).toBe(403);
+    expect(sbInLive.getHeader("content-type")).toBe("application/problem+json; charset=utf-8");
+    expect(sbInLive.getHeader("x-content-type-options")).toBe("nosniff");
+    expect(sbInLive.getHeader("cache-control")).toBe("no-store");
+    expect(sbInLive.getBody()).toMatchObject({
+      type: "https://paymos.io/docs/errors/codes#environment_mismatch",
+      status: 403,
+      code: "environment_mismatch",
+    });
+
+    // 2. Live event (is_test: false) against Sandbox API key -> 403 environment_mismatch
+    const liveInSb = sendSigned(
+      { PAYMOS_API_KEY: "pk_test_sb", PAYMOS_WEBHOOK_SECRET: testSecret },
+      testSecret,
+      { invoice_id: "inv_1", is_test: false },
+    );
+    expect(liveInSb.getStatus()).toBe(403);
+    expect((liveInSb.getBody() as Record<string, unknown>).code).toBe("environment_mismatch");
+
+    // 3. Explicit whsec_test_* secret conflicting with pk_live_* API key (and vice versa) -> 403
+    const conflictLive = sendSigned(
+      { PAYMOS_API_KEY: "pk_live_prod", PAYMOS_WEBHOOK_SECRET: testSecret },
+      testSecret,
+      { invoice_id: "inv_1", is_test: false },
+    );
+    expect(conflictLive.getStatus()).toBe(403);
+    expect((conflictLive.getBody() as Record<string, unknown>).code).toBe("environment_mismatch");
+
+    const conflictSb = sendSigned(
+      { PAYMOS_API_KEY: "pk_test_sb", PAYMOS_WEBHOOK_SECRET: liveSecret },
+      liveSecret,
+      { invoice_id: "inv_1", is_test: true },
+    );
+    expect(conflictSb.getStatus()).toBe(403);
+    expect((conflictSb.getBody() as Record<string, unknown>).code).toBe("environment_mismatch");
+
+    // 4. API key omitted: infer expected environment from whsec_live_ / whsec_test_
+    const inferredLive = sendSigned(
+      { PAYMOS_WEBHOOK_SECRET: liveSecret },
+      liveSecret,
+      { invoice_id: "inv_1", is_test: true },
+    );
+    expect(inferredLive.getStatus()).toBe(403);
+    expect((inferredLive.getBody() as Record<string, unknown>).code).toBe("environment_mismatch");
+
+    const inferredSb = sendSigned(
+      { PAYMOS_WEBHOOK_SECRET: testSecret },
+      testSecret,
+      { invoice_id: "inv_1", is_test: false },
+    );
+    expect(inferredSb.getStatus()).toBe(403);
+    expect((inferredSb.getBody() as Record<string, unknown>).code).toBe("environment_mismatch");
+
+    // 5. Missing or non-boolean data.is_test -> 403 environment_mismatch
+    for (const badData of [
+      { invoice_id: "inv_missing" },
+      { invoice_id: "inv_str_f", is_test: "false" },
+      { invoice_id: "inv_str_t", is_test: "true" },
+      { invoice_id: "inv_0", is_test: 0 },
+      { invoice_id: "inv_1", is_test: 1 },
+      { invoice_id: "inv_null", is_test: null },
+      { invoice_id: "inv_camel", isTest: false },
+    ]) {
+      const badOut = sendSigned({ PAYMOS_WEBHOOK_SECRET: unprefixed }, unprefixed, badData);
+      expect(badOut.getStatus()).toBe(403);
+      expect((badOut.getBody() as Record<string, unknown>).code).toBe("environment_mismatch");
+    }
+
+    // 6. Matching Live and Sandbox environments pass cleanly -> 200
+    const liveOk = sendSigned(
+      { PAYMOS_API_KEY: "pk_live_prod", PAYMOS_WEBHOOK_SECRET: liveSecret },
+      liveSecret,
+      { invoice_id: "inv_ok_live", is_test: false },
+    );
+    expect(liveOk.getStatus()).toBe(200);
+
+    const sbOk = sendSigned(
+      { PAYMOS_API_KEY: "pk_test_sb", PAYMOS_WEBHOOK_SECRET: testSecret },
+      testSecret,
+      { invoice_id: "inv_ok_sb", is_test: true },
+    );
+    expect(sbOk.getStatus()).toBe(200);
+  });
+
+  it("GET /invoices/:id rejects '.' and '..' dot-segments with HTTP 400 without calling client (R9-A4-05)", async () => {
+    const { router, routes } = createMockRouter();
+    const get = vi.fn();
+    registerPaymosEndpoint(router, {}, { client: { invoices: { create: vi.fn(), get } } });
+    const handler = routes.get("GET /invoices/:id")!;
+
+    for (const dotId of [".", "..", " . ", " .. "]) {
+      const out = createMockRes();
+      await handler(
+        { params: { id: dotId }, headers: {}, accountability: { user: "test-user" } },
+        out.res,
+      );
+      expect(out.getStatus()).toBe(400);
+      expect(out.getHeader("content-type")).toBe("application/problem+json; charset=utf-8");
+      expect((out.getBody() as Record<string, unknown>).code).toBe("invalid_invoice_id");
+    }
+    expect(get).not.toHaveBeenCalled();
   });
 });

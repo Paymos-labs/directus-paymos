@@ -80,6 +80,28 @@ function hasAuthenticatedUser(req: DirectusRequestLike): boolean {
   return typeof user === "string" && user.trim().length > 0;
 }
 
+function classifyApiKeyEnvironment(apiKey: string): "live" | "sandbox" | null {
+  const trimmed = apiKey.trim();
+  if (trimmed.startsWith("pk_live_") || trimmed.startsWith("rk_live_")) {
+    return "live";
+  }
+  if (trimmed.startsWith("pk_test_") || trimmed.startsWith("rk_test_")) {
+    return "sandbox";
+  }
+  return null;
+}
+
+function classifyWebhookSecretEnvironment(secret: string): "live" | "sandbox" | null {
+  const lower = secret.trim().toLowerCase();
+  if (lower.startsWith("whsec_live_")) {
+    return "live";
+  }
+  if (lower.startsWith("whsec_test_")) {
+    return "sandbox";
+  }
+  return null;
+}
+
 export function createPaymosClientFromEnv(env: Record<string, string | undefined> = process.env): Paymos {
   const apiKey = (env.PAYMOS_API_KEY ?? "").trim();
   const apiSecret = (env.PAYMOS_API_SECRET ?? "").trim();
@@ -193,6 +215,10 @@ export function registerPaymosEndpoint(
         sendProblem(res, 400, "Bad Request", "invoice id is required", "invoice_id_required");
         return;
       }
+      if (id === "." || id === "..") {
+        sendProblem(res, 400, "Bad Request", "invoice id must not be a dot-segment", "invalid_invoice_id");
+        return;
+      }
       const client = getClient();
       const invoice = await client.invoices.get(id);
       res.status(200).json(invoice);
@@ -235,6 +261,70 @@ export function registerPaymosEndpoint(
 
     try {
       const event = verifier.constructEvent(signature, payload);
+      const rawParsed = JSON.parse(payload) as Record<string, unknown>;
+      const rawData =
+        rawParsed !== null &&
+        typeof rawParsed === "object" &&
+        !Array.isArray(rawParsed) &&
+        rawParsed.data !== null &&
+        typeof rawParsed.data === "object" &&
+        !Array.isArray(rawParsed.data)
+          ? (rawParsed.data as Record<string, unknown>)
+          : null;
+
+      const apiKey = (env.PAYMOS_API_KEY ?? "").trim();
+      const apiKeyEnv = apiKey ? classifyApiKeyEnvironment(apiKey) : null;
+      const secretEnv = classifyWebhookSecretEnvironment(secret);
+
+      if (apiKey !== "" && apiKeyEnv === null) {
+        sendProblem(
+          res,
+          403,
+          "Forbidden",
+          "Webhook environment does not match configured Paymos environment",
+          "environment_mismatch",
+        );
+        return;
+      }
+
+      if (apiKeyEnv !== null && secretEnv !== null && secretEnv !== apiKeyEnv) {
+        sendProblem(
+          res,
+          403,
+          "Forbidden",
+          "Webhook signing secret environment does not match configured Paymos environment",
+          "environment_mismatch",
+        );
+        return;
+      }
+
+      if (
+        rawData === null ||
+        !Object.prototype.hasOwnProperty.call(rawData, "is_test") ||
+        typeof rawData.is_test !== "boolean"
+      ) {
+        sendProblem(
+          res,
+          403,
+          "Forbidden",
+          "Webhook payload data.is_test must be an explicit boolean",
+          "environment_mismatch",
+        );
+        return;
+      }
+
+      const expectedEnv = apiKeyEnv ?? secretEnv;
+      if (expectedEnv !== null && rawData.is_test !== (expectedEnv === "sandbox")) {
+        sendProblem(
+          res,
+          403,
+          "Forbidden",
+          "Webhook environment does not match configured Paymos environment",
+          "environment_mismatch",
+        );
+        return;
+      }
+
       res.status(200).json({ received: true, verified: true, eventType: event.eventType });
     } catch (err) {
       context.logger?.warn?.("Paymos webhook payload parse error", err);

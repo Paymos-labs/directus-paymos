@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+## [1.0.3] - 2026-12-30
+
+- fix(plugins,sdks): harden webhook env parity, retry storms, SSRF, redirects & release scripts (Waves 3-10)
+
 ## 1.0.2 (2026-12-09)
 
 - Align RFC 9457 Problem Details `type` URIs with Paymos Core (`https://paymos.io/docs/errors/codes#<code>`).
