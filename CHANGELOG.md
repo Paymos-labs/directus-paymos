@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [1.0.5] - 2027-01-01
+
+- fix(plugins): enable npm OIDC trusted publishing across 28 npm packages [release:patch]
+- ci(plugins): add npm OIDC publish workflows for 28 live npm packages
+
 ## [1.0.4] - 2027-01-01
 
 - fix(plugins): enforce fail-closed auth, refund/lock guards, and invoice ownership across 23 plugins
