@@ -27,15 +27,20 @@ PAYMOS_PROJECT_ID=prj_...
 PAYMOS_WEBHOOK_SECRET=whsec_...
 # Optional (defaults to https://api.paymos.io)
 PAYMOS_BASE_URL=https://api.paymos.io
+# Optional: lock non-admin crypto checkouts (USDT, USDC, USD1, DAI, XAUT) to a single network
+PAYMOS_DEFAULT_NETWORK=TRC20
+# Optional opt-in overrides (default: false — keep disabled unless explicitly needed)
+PAYMOS_ALLOW_CLIENT_ID_OVERRIDE=false
+PAYMOS_ALLOW_CROSS_USER_INVOICE_ACCESS=false
 ```
 
-## Endpoints
+## Endpoints & Security Model
 
 The extension registers three routes under `/paymos`:
 
-- `POST /paymos/checkout` — Create a hosted Paymos invoice (`amount`, `currency`, `projectId`, `externalOrderId`, `network`). Returns `{ invoiceId, paymentUrl, status, amount, currency }`.
-- `GET /paymos/invoices/:id` — Retrieve live invoice status from Paymos.
-- `POST /paymos/webhook` — Verify incoming Paymos `X-Webhook-Signature` webhook signatures via `@paymos/sdk` `WebhookVerifier`.
+- `POST /paymos/checkout` — Requires an authenticated Directus user (`req.accountability.user`). For non-admin callers (`accountability.admin !== true`), `projectId` is locked to `PAYMOS_PROJECT_ID`, `clientId` is bound to `accountability.user` (unless `PAYMOS_ALLOW_CLIENT_ID_OVERRIDE=true`), `network` is stripped for fiat currencies and locked to `PAYMOS_DEFAULT_NETWORK` when configured on crypto currencies, and `externalOrderId` is automatically prefixed with `u_<userId>_` to prevent cross-user order collisions. Returns `{ invoiceId, paymentUrl, status, amount, currency }`.
+- `GET /paymos/invoices/:id` — Requires an authenticated Directus user and enforces invoice ownership (`invoice.order.clientId === accountability.user`). Non-admin callers attempting to read another user's or an unowned invoice receive RFC 9457 `403 forbidden_invoice_access` unless `accountability.admin === true` or `PAYMOS_ALLOW_CROSS_USER_INVOICE_ACCESS=true`.
+- `POST /paymos/webhook` — Verify incoming Paymos `X-Webhook-Signature` webhook signatures via `@paymos/sdk` `WebhookVerifier` with strict environment (`is_test`) parity checks.
 
 ## License
 

@@ -59,7 +59,7 @@ describe("directus-extension-paymos", () => {
       invoiceId: "inv_dir_001",
       paymentUrl: "https://pay.paymos.io/inv_dir_001",
       status: "awaiting_payment",
-      order: { externalId: "dir-42", amount: "25.00", currency: "USD" },
+      order: { externalId: "u_test-user_dir-42", clientId: "test-user", amount: "25.00", currency: "USD" },
     } as Invoice);
 
     registerPaymosEndpoint(
@@ -83,6 +83,14 @@ describe("directus-extension-paymos", () => {
       ok.res
     );
     expect(ok.getStatus()).toBe(200);
+    expect(create).toHaveBeenCalledWith({
+      projectId: "proj_dir",
+      amount: "25.00",
+      currency: "USD",
+      externalOrderId: "u_test-user_dir-42",
+      network: undefined,
+      clientId: "test-user",
+    });
     expect(ok.getBody()).toEqual({
       invoiceId: "inv_dir_001",
       paymentUrl: "https://pay.paymos.io/inv_dir_001",
@@ -135,11 +143,12 @@ describe("directus-extension-paymos", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it("GET /invoices/:id proxies to Paymos invoices.get", async () => {
+  it("GET /invoices/:id proxies to Paymos invoices.get for invoice owner", async () => {
     const { router, routes } = createMockRouter();
     const get = vi.fn().mockResolvedValue({
       invoiceId: "inv_dir_002",
       status: "paid",
+      order: { externalId: "u_test-user_1", clientId: "test-user", amount: "25.00", currency: "USD" },
     } as Invoice);
 
     registerPaymosEndpoint(router, {}, { client: { invoices: { create: vi.fn(), get } } });
@@ -606,5 +615,311 @@ describe("directus-extension-paymos", () => {
       expect((out.getBody() as Record<string, unknown>).code).toBe("invalid_invoice_id");
     }
     expect(get).not.toHaveBeenCalled();
+  });
+
+  it("GET /invoices/:id blocks cross-user IDOR and unowned invoices with 403 while permitting owner, admin, and opt-in cross-user flag", async () => {
+    const foreignInvoice = {
+      invoiceId: "inv_user_b",
+      status: "paid",
+      order: { externalId: "u_user-b_ord1", clientId: "user-b", amount: "50.00", currency: "USD" },
+    } as Invoice;
+
+    const unownedInvoice = {
+      invoiceId: "inv_unowned",
+      status: "paid",
+      order: { externalId: "legacy_ord1", amount: "10.00", currency: "USD" },
+    } as Invoice;
+
+    const get = vi.fn(async (id: string) =>
+      id === "inv_unowned" ? unownedInvoice : foreignInvoice,
+    );
+
+    const { router, routes } = createMockRouter();
+    registerPaymosEndpoint(router, {}, { client: { invoices: { create: vi.fn(), get } } });
+    const handler = routes.get("GET /invoices/:id")!;
+
+    // 1. Non-admin User A reading User B's invoice -> 403 forbidden_invoice_access
+    const idorOut = createMockRes();
+    await handler(
+      { params: { id: "inv_user_b" }, headers: {}, accountability: { user: "user-a", admin: false } },
+      idorOut.res,
+    );
+    expect(idorOut.getStatus()).toBe(403);
+    expect(idorOut.getHeader("content-type")).toBe("application/problem+json; charset=utf-8");
+    expect(idorOut.getHeader("x-content-type-options")).toBe("nosniff");
+    expect(idorOut.getHeader("cache-control")).toBe("no-store");
+    expect(idorOut.getBody()).toEqual({
+      type: "https://paymos.io/docs/errors/codes#forbidden_invoice_access",
+      title: "Forbidden",
+      status: 403,
+      detail: "You do not have permission to access this invoice",
+      code: "forbidden_invoice_access",
+    });
+    expect(JSON.stringify(idorOut.getBody())).not.toContain("inv_user_b");
+
+    // 2. Non-admin User A reading unowned invoice (missing order.clientId) -> 403 fail-closed
+    const unownedOut = createMockRes();
+    await handler(
+      { params: { id: "inv_unowned" }, headers: {}, accountability: { user: "user-a" } },
+      unownedOut.res,
+    );
+    expect(unownedOut.getStatus()).toBe(403);
+    expect((unownedOut.getBody() as Record<string, unknown>).code).toBe("forbidden_invoice_access");
+
+    // 3. Owner User B reading own invoice -> 200
+    const ownerOut = createMockRes();
+    await handler(
+      { params: { id: "inv_user_b" }, headers: {}, accountability: { user: "user-b" } },
+      ownerOut.res,
+    );
+    expect(ownerOut.getStatus()).toBe(200);
+    expect(ownerOut.getBody()).toEqual(foreignInvoice);
+
+    // 4. Admin reading User B's invoice -> 200
+    const adminOut = createMockRes();
+    await handler(
+      { params: { id: "inv_user_b" }, headers: {}, accountability: { user: "admin-1", admin: true } },
+      adminOut.res,
+    );
+    expect(adminOut.getStatus()).toBe(200);
+    expect(adminOut.getBody()).toEqual(foreignInvoice);
+
+    // 5. Opt-in PAYMOS_ALLOW_CROSS_USER_INVOICE_ACCESS=true -> 200 for non-admin
+    const optIn = createMockRouter();
+    registerPaymosEndpoint(
+      optIn.router,
+      { env: { PAYMOS_ALLOW_CROSS_USER_INVOICE_ACCESS: "true" } },
+      { client: { invoices: { create: vi.fn(), get } } },
+    );
+    const optInOut = createMockRes();
+    await optIn.routes.get("GET /invoices/:id")!(
+      { params: { id: "inv_user_b" }, headers: {}, accountability: { user: "user-a" } },
+      optInOut.res,
+    );
+    expect(optInOut.getStatus()).toBe(200);
+    expect(optInOut.getBody()).toEqual(foreignInvoice);
+  });
+
+  it("POST /checkout locks projectId, clientId, defaultNetwork, strips fiat network, and scopes externalOrderId for non-admins", async () => {
+    const create = vi.fn(async (params) => ({
+      invoiceId: "inv_sec_1",
+      paymentUrl: "https://pay.paymos.io/inv_sec_1",
+      status: "awaiting_payment",
+      order: {
+        externalId: params.externalOrderId,
+        clientId: params.clientId ?? undefined,
+        amount: params.amount,
+        currency: params.currency,
+      },
+    } as Invoice));
+
+    const { router, routes } = createMockRouter();
+    registerPaymosEndpoint(
+      router,
+      { env: { PAYMOS_PROJECT_ID: "proj_locked", PAYMOS_DEFAULT_NETWORK: "TRC20" } },
+      { client: { invoices: { create, get: vi.fn() } } },
+    );
+    const handler = routes.get("POST /checkout")!;
+
+    // 1. Non-admin trying to override projectId -> 403 forbidden_project_id
+    const badProject = createMockRes();
+    await handler(
+      {
+        body: { amount: "10.00", currency: "USD", projectId: "proj_attacker" },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      badProject.res,
+    );
+    expect(badProject.getStatus()).toBe(403);
+    expect(badProject.getHeader("content-type")).toBe("application/problem+json; charset=utf-8");
+    expect((badProject.getBody() as Record<string, unknown>).code).toBe("forbidden_project_id");
+
+    // 2. Non-admin trying to spoof foreign clientId -> 403 forbidden_client_id
+    const badClient = createMockRes();
+    await handler(
+      {
+        body: { amount: "10.00", currency: "USD", clientId: "user-b" },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      badClient.res,
+    );
+    expect(badClient.getStatus()).toBe(403);
+    expect((badClient.getBody() as Record<string, unknown>).code).toBe("forbidden_client_id");
+
+    // 3. Non-admin supplying mismatched network on crypto currency -> 403 forbidden_network
+    const badNetwork = createMockRes();
+    await handler(
+      {
+        body: { amount: "10.00", currency: "USDT", network: "ERC20" },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      badNetwork.res,
+    );
+    expect(badNetwork.getStatus()).toBe(403);
+    expect((badNetwork.getBody() as Record<string, unknown>).code).toBe("forbidden_network");
+    expect(create).not.toHaveBeenCalled();
+
+    // 4. Non-admin on fiat currency (USD) with network supplied -> network is stripped (undefined), clientId bound, externalOrderId scoped
+    const fiatOut = createMockRes();
+    await handler(
+      {
+        body: {
+          amount: "15.00",
+          currency: "USD",
+          projectId: "proj_locked",
+          clientId: "user-a",
+          network: "ERC20",
+          externalOrderId: "order-77",
+        },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      fiatOut.res,
+    );
+    expect(fiatOut.getStatus()).toBe(200);
+    expect(create).toHaveBeenLastCalledWith({
+      projectId: "proj_locked",
+      amount: "15.00",
+      currency: "USD",
+      externalOrderId: "u_user-a_order-77",
+      network: undefined,
+      clientId: "user-a",
+    });
+
+    // 5. Non-admin on crypto currency (USDT) omitting network -> uses PAYMOS_DEFAULT_NETWORK; already-prefixed externalOrderId not double-prefixed
+    const cryptoOut = createMockRes();
+    await handler(
+      {
+        body: {
+          amount: "20.00",
+          currency: "usdt",
+          externalOrderId: "u_user-a_already-prefixed",
+        },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      cryptoOut.res,
+    );
+    expect(cryptoOut.getStatus()).toBe(200);
+    expect(create).toHaveBeenLastCalledWith({
+      projectId: "proj_locked",
+      amount: "20.00",
+      currency: "USDT",
+      externalOrderId: "u_user-a_already-prefixed",
+      network: "TRC20",
+      clientId: "user-a",
+    });
+
+    // 6. Non-admin passing matching lowercase network + >128 char externalOrderId -> normalized network & safely truncated to 128 chars
+    const longOrderOut = createMockRes();
+    await handler(
+      {
+        body: {
+          amount: "25.00",
+          currency: "XAUT",
+          network: "trc20",
+          externalOrderId: "x".repeat(140),
+        },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      longOrderOut.res,
+    );
+    expect(longOrderOut.getStatus()).toBe(200);
+    const lastCall = create.mock.calls.at(-1)?.[0];
+    expect(lastCall?.network).toBe("TRC20");
+    expect(lastCall?.externalOrderId.startsWith("u_user-a_")).toBe(true);
+    expect(lastCall?.externalOrderId.length).toBe(128);
+
+    // 7. Non-admin omitting externalOrderId -> generated with u_<user>_ prefix (<= 128 chars)
+    const autoOrderOut = createMockRes();
+    await handler(
+      {
+        body: { amount: "5.00", currency: "USDC" },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      autoOrderOut.res,
+    );
+    expect(autoOrderOut.getStatus()).toBe(200);
+    const autoCall = create.mock.calls.at(-1)?.[0];
+    expect(autoCall?.externalOrderId.startsWith("u_user-a_")).toBe(true);
+    expect(autoCall?.externalOrderId.length).toBeLessThanOrEqual(128);
+
+    // 8. Admin can override projectId, clientId, network (on crypto), and externalOrderId
+    const adminOut = createMockRes();
+    await handler(
+      {
+        body: {
+          amount: "99.00",
+          currency: "USDT",
+          projectId: "proj_other",
+          clientId: "customer-99",
+          network: "ERC20",
+          externalOrderId: "admin-order-1",
+        },
+        headers: {},
+        accountability: { user: "admin-1", admin: true },
+      },
+      adminOut.res,
+    );
+    expect(adminOut.getStatus()).toBe(200);
+    expect(create).toHaveBeenLastCalledWith({
+      projectId: "proj_other",
+      amount: "99.00",
+      currency: "USDT",
+      externalOrderId: "admin-order-1",
+      network: "ERC20",
+      clientId: "customer-99",
+    });
+
+    // 9. Opt-in PAYMOS_ALLOW_CLIENT_ID_OVERRIDE=true allows non-admin clientId override while still enforcing projectId lock
+    const optIn = createMockRouter();
+    registerPaymosEndpoint(
+      optIn.router,
+      { env: { PAYMOS_PROJECT_ID: "proj_locked", PAYMOS_ALLOW_CLIENT_ID_OVERRIDE: "true" } },
+      { client: { invoices: { create, get: vi.fn() } } },
+    );
+    const optInHandler = optIn.routes.get("POST /checkout")!;
+    const optInOut = createMockRes();
+    await optInHandler(
+      {
+        body: { amount: "12.00", currency: "USD", clientId: "customer-42", externalOrderId: "ord-opt" },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      optInOut.res,
+    );
+    expect(optInOut.getStatus()).toBe(200);
+    expect(create).toHaveBeenLastCalledWith({
+      projectId: "proj_locked",
+      amount: "12.00",
+      currency: "USD",
+      externalOrderId: "u_user-a_ord-opt",
+      network: undefined,
+      clientId: "customer-42",
+    });
+
+    // 10. Non-admin passing projectId when PAYMOS_PROJECT_ID is unset -> 403 forbidden_project_id (fail-closed)
+    const noProject = createMockRouter();
+    registerPaymosEndpoint(
+      noProject.router,
+      { env: {} },
+      { client: { invoices: { create, get: vi.fn() } } },
+    );
+    const noProjectOut = createMockRes();
+    await noProject.routes.get("POST /checkout")!(
+      {
+        body: { amount: "10.00", currency: "USD", projectId: "proj_injected" },
+        headers: {},
+        accountability: { user: "user-a" },
+      },
+      noProjectOut.res,
+    );
+    expect(noProjectOut.getStatus()).toBe(403);
+    expect((noProjectOut.getBody() as Record<string, unknown>).code).toBe("forbidden_project_id");
   });
 });

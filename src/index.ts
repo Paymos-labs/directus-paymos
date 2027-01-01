@@ -57,6 +57,19 @@ export interface PaymosEndpointDependencies {
 }
 
 export const DEFAULT_PAYMOS_BASE_URL = "https://api.paymos.io";
+const CRYPTO_CURRENCIES = new Set(["USDT", "USDC", "USD1", "DAI", "XAUT"]);
+const MAX_EXTERNAL_ORDER_ID_LENGTH = 128;
+
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  return (value ?? "").trim() === "true";
+}
+
+function scopeUserExternalOrderId(userId: string, rawExtId: string): string {
+  const prefix = `u_${userId}_`;
+  const base = rawExtId || generateExternalOrderId("directus");
+  const scoped = base.startsWith(prefix) ? base : `${prefix}${base}`;
+  return scoped.slice(0, MAX_EXTERNAL_ORDER_ID_LENGTH);
+}
 
 function firstHeader(value: string | string[] | undefined): string {
   if (Array.isArray(value)) {
@@ -158,22 +171,93 @@ export function registerPaymosEndpoint(
     }
 
     try {
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const amount = String(body.amount ?? "").trim();
-      const projectId = String(body.projectId ?? env.PAYMOS_PROJECT_ID ?? "").trim();
+      const body = (
+        req.body !== null && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {}
+      ) as Record<string, unknown>;
+      const isAdmin = req.accountability?.admin === true;
+      const currentUser = String(req.accountability?.user ?? "").trim();
 
+      const amount = String(body.amount ?? "").trim();
       if (!amount) {
         sendProblem(res, 400, "Bad Request", "amount is required", "amount_required");
         return;
       }
+
+      const configuredProjectId = (env.PAYMOS_PROJECT_ID ?? "").trim();
+      const requestedProjectId =
+        body.projectId !== undefined && body.projectId !== null ? String(body.projectId).trim() : "";
+
+      if (!isAdmin && requestedProjectId && requestedProjectId !== configuredProjectId) {
+        sendProblem(res, 403, "Forbidden", "Non-admin callers cannot override projectId", "forbidden_project_id");
+        return;
+      }
+
+      const projectId = isAdmin ? requestedProjectId || configuredProjectId : configuredProjectId;
       if (!projectId) {
         sendProblem(res, 400, "Bad Request", "projectId is required", "project_id_required");
         return;
       }
 
-      const currency = String(body.currency ?? "USD").trim().toUpperCase();
-      const extId = body.externalOrderId ? String(body.externalOrderId).trim() : generateExternalOrderId("directus");
-      const network = body.network ? (String(body.network).trim() as NetworkCode) : undefined;
+      const allowClientIdOverride = isTruthyEnvFlag(env.PAYMOS_ALLOW_CLIENT_ID_OVERRIDE);
+      const requestedClientId =
+        body.clientId !== undefined && body.clientId !== null ? String(body.clientId).trim() : "";
+
+      let clientId: string | undefined;
+      if (isAdmin) {
+        clientId = requestedClientId || undefined;
+      } else if (allowClientIdOverride) {
+        clientId = requestedClientId || currentUser;
+      } else {
+        if (requestedClientId && requestedClientId !== currentUser) {
+          sendProblem(res, 403, "Forbidden", "Non-admin callers cannot override clientId", "forbidden_client_id");
+          return;
+        }
+        clientId = currentUser;
+      }
+
+      const rawCurrency =
+        body.currency !== undefined && body.currency !== null ? String(body.currency).trim() : "";
+      const currency = (rawCurrency || "USD").toUpperCase();
+      const isCrypto = CRYPTO_CURRENCIES.has(currency);
+
+      const configuredDefaultNetwork = (env.PAYMOS_DEFAULT_NETWORK ?? "").trim().toUpperCase();
+      const requestedNetwork =
+        body.network !== undefined && body.network !== null ? String(body.network).trim().toUpperCase() : "";
+
+      let network: NetworkCode | undefined;
+      if (!isCrypto) {
+        network = undefined;
+      } else if (!isAdmin) {
+        if (configuredDefaultNetwork) {
+          if (requestedNetwork && requestedNetwork !== configuredDefaultNetwork) {
+            sendProblem(
+              res,
+              403,
+              "Forbidden",
+              "Network does not match configured default network",
+              "forbidden_network",
+            );
+            return;
+          }
+          network = configuredDefaultNetwork as NetworkCode;
+        } else {
+          network = requestedNetwork ? (requestedNetwork as NetworkCode) : undefined;
+        }
+      } else {
+        network = requestedNetwork
+          ? (requestedNetwork as NetworkCode)
+          : configuredDefaultNetwork
+            ? (configuredDefaultNetwork as NetworkCode)
+            : undefined;
+      }
+
+      const rawExtId =
+        body.externalOrderId !== undefined && body.externalOrderId !== null
+          ? String(body.externalOrderId).trim()
+          : "";
+      const extId = isAdmin
+        ? (rawExtId || generateExternalOrderId("directus")).slice(0, MAX_EXTERNAL_ORDER_ID_LENGTH)
+        : scopeUserExternalOrderId(currentUser, rawExtId);
 
       const client = getClient();
       const invoice = await client.invoices.create({
@@ -182,7 +266,7 @@ export function registerPaymosEndpoint(
         currency,
         externalOrderId: extId,
         network,
-        clientId: body.clientId ? String(body.clientId) : undefined,
+        clientId,
       });
 
       if (!invoice.invoiceId || !invoice.paymentUrl) {
@@ -221,6 +305,24 @@ export function registerPaymosEndpoint(
       }
       const client = getClient();
       const invoice = await client.invoices.get(id);
+
+      const isAdmin = req.accountability?.admin === true;
+      const allowCrossUser = isTruthyEnvFlag(env.PAYMOS_ALLOW_CROSS_USER_INVOICE_ACCESS);
+      const currentUser = String(req.accountability?.user ?? "").trim();
+      const invoiceOwner =
+        typeof invoice.order?.clientId === "string" ? invoice.order.clientId.trim() : "";
+
+      if (!isAdmin && !allowCrossUser && invoiceOwner !== currentUser) {
+        sendProblem(
+          res,
+          403,
+          "Forbidden",
+          "You do not have permission to access this invoice",
+          "forbidden_invoice_access",
+        );
+        return;
+      }
+
       res.status(200).json(invoice);
     } catch (err) {
       context.logger?.error?.("Paymos invoices.get error", err);
